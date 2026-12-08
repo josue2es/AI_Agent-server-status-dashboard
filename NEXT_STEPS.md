@@ -38,6 +38,9 @@ Produced 2026-07-31 from a full code review of `dashboard.py` plus the owner's f
 - [x] D1.3 Speed-test cooldown 1 h → 3 min
 - [x] D2.1 Hermes Agent workspace support
 - [ ] D2.2 Hermes API key discovery (follow-up, see below)
+- [ ] F2.1 Machine-readable snapshot + cron fields (prerequisite for F2.2)
+- [ ] F2.2 Alerts with Telegram delivery
+- [ ] F2.3 Fleet overview grid
 
 ## P1 — Security (land these first; they are small)
 
@@ -199,6 +202,35 @@ Unauthenticated `GET /health` → 200 + `{"status": "ok", "last_sample_age_s": .
 - **Problem:** `find_api_key` reads openclaw auth profiles only, so on a Hermes-only host the API test panel is visible (that server does have agents) but every probe answers `No API key configured for provider '<name>'`.
 - **Change:** read `~/.hermes/auth.json` — schema differs from openclaw's `auth-profiles.json`, so confirm it against a real file first. Never log or render key material. Left out of D2.1 on the owner's instruction: mixing credential handling into that change would have muddied review.
 - **Accept:** the API test finds a key on a Hermes-only host and reports latency, with no key material in any log, response, or panel.
+
+## F2 — Alerts and fleet overview (owner request, 2026-12-08)
+
+The dashboard only helps while someone is looking at it, and it shows one server at a time. F2 makes it tell you when something breaks and lets you see every server at once. It stays inside the existing model: the **hub pulls** from nodes on its own schedule. Telegram is an outbound notification to a person, not a push of metrics, so it doesn't conflict with "no push-based metrics". Delivery is Telegram (owner's choice), via raw `urllib` like everything else.
+
+### F2.1 Machine-readable snapshot + cron fields
+- **Where:** `get_sys_info`, `collector`, `get_cron_jobs`.
+- **Problem:** the snapshot carries disk usage only as display text and CPU only as raw `/proc/stat` ticks, and cron jobs carry their next run only as a `LOCAL_TZ` display string formatted *on the node*. A hub in a different timezone can't parse that string correctly.
+- **Change:** add `disk_percent` (in `get_sys_info`) and `cpu_percent` (in `collector`, once a delta exists) to the snapshot; add `next_ts` (epoch seconds, or `None`) to every cron job in `get_cron_jobs`, parsed from `next` with the node's own `LOCAL_TZ`. It goes in the shared wrapper, not in `_openclaw_cron` / `_hermes_cron`, so both readers stay byte-identical. All three fields are additive, so older hubs ignore them.
+- **Accept:** `/api/snapshot` includes `disk_percent` and (after the second sample) `cpu_percent`; every `/api/agentdata` cron row has `next_ts` matching its `next` text; the readers' own output is unchanged.
+
+### F2.2 Alerts with Telegram delivery
+- **Where:** new `alerts` section after `data sources`; `init_db` (new `alerts` table); config at the top; `main` (start the thread in hub mode only).
+- **Change:** a `fleet_watcher` daemon thread (hub only) polls every server every `DASHBOARD_FLEET_INTERVAL` s (default 30) through `source_snapshot`, plus `source_agentdata` every other tick, and evaluates these rules:
+  - **down:** read fails for `DASHBOARD_ALERT_DOWN_AFTER` s (default 90)
+  - **stale:** `sampled_at` hasn't advanced for that long (collector thread died). Compared against the hub's own clock, so node clock skew can't trigger it.
+  - **disk:** `disk_percent ≥ DASHBOARD_ALERT_DISK` (90), fires immediately
+  - **ram / cpu / loss:** `≥ DASHBOARD_ALERT_RAM` (90) / `_CPU` (95) / `_LOSS` (20), sustained for `DASHBOARD_ALERT_SUSTAIN` s (300)
+  - **cron overdue:** an enabled job whose `next_ts` is more than `DASHBOARD_ALERT_CRON_GRACE` s (900) in the past. The scheduler didn't run it, which usually means the agent is down.
+
+  A threshold of `0` disables that rule. Each alert is a row in `alerts` (`resolved IS NULL` while active), so a restart neither re-sends nor forgets open alerts. Telegram gets one message when an alert opens and one when it resolves. If the server is unreachable, its metric rules stay where they are (unknown ≠ fine). A server removed from the registry has its alerts closed silently. Resolved rows older than 30 days are pruned. Fields an old node doesn't send skip their rule instead of firing.
+- **Telegram:** `DASHBOARD_TELEGRAM_TOKEN` + `DASHBOARD_TELEGRAM_CHAT_ID`, both optional; without them alerts are dashboard-only. The token is in the request path (Telegram's design), so it must **never** appear in a log, an error message, or the UI. Errors report the HTTP code and Telegram's `description` only.
+- **UI:** an **Alerts** card at the top showing active alerts, the last few resolved ones, whether Telegram is configured, and a **Send test alert** button.
+- **Accept:** stopping a node raises one "down" message after ~90 s and one "resolved" message when it returns; a restart of the hub while an alert is open sends nothing new; with Telegram unset everything still works and the card says so; `grep` of logs and UI shows no token.
+
+### F2.3 Fleet overview grid
+- **Where:** `main_page`; reads the watcher's `fleet` cache (guarded by `fleet_lock`).
+- **Change:** when more than one server is registered, the top of the page shows a card per server: reachable or not, CPU / RAM / disk %, ping, agent-workspace count, and an active-alert badge. Clicking a card selects that server. The cache is filled through the `source_*` seam per server, so it never shows local numbers under a remote's name. Clients read the cache instead of each polling every node.
+- **Accept:** with two servers registered and one of them stopped, the grid shows one green and one red card within a poll interval; clicking a card switches the page to that server; with only the local server the grid is hidden.
 
 ## Out of scope (decided — do not do)
 
