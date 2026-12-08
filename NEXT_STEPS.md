@@ -38,7 +38,7 @@ Produced 2026-07-31 from a full code review of `dashboard.py` plus the owner's f
 - [x] D1.3 Speed-test cooldown 1 h → 3 min
 - [x] D2.1 Hermes Agent workspace support
 - [ ] D2.2 Hermes API key discovery (follow-up, see below)
-- [ ] F2.1 Machine-readable snapshot + cron fields (prerequisite for F2.2)
+- [x] F2.1 Machine-readable snapshot + cron fields (prerequisite for F2.2)
 - [ ] F2.2 Alerts with Telegram delivery
 - [ ] F2.3 Fleet overview grid
 

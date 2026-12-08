@@ -248,6 +248,7 @@ def get_sys_info():
     try:
         total, used, _free = shutil.disk_usage(DISK_PATH)
         info['disk'] = f"{used/(1024**3):.2f} GB / {total/(1024**3):.2f} GB ({(used/total)*100:.1f}%)"
+        info['disk_percent'] = round((used / total) * 100, 1)  # numeric, for alerts and the fleet grid
     except Exception:
         info['disk'] = 'Error fetching disk space'
 
@@ -323,6 +324,7 @@ def collector():
                 idle_diff = data['cpu_raw']['idle'] - last_cpu_idle
                 total_diff = data['cpu_raw']['total'] - last_cpu_total
                 cpu_pct = ((total_diff - idle_diff) / total_diff) * 100.0 if total_diff > 0 else 0.0
+                data['cpu_percent'] = round(cpu_pct, 1)  # absent until a delta exists
 
                 with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
                     conn.execute(
@@ -430,8 +432,22 @@ def _hermes_cron(user):
     return jobs
 
 
+def _stamp_epoch(text):
+    """Inverse of the readers' '%Y-%m-%d %H:%M:%S' LOCAL_TZ format; None for 'N/A'."""
+    try:
+        return datetime.strptime(text, '%Y-%m-%d %H:%M:%S').replace(tzinfo=LOCAL_TZ).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def get_cron_jobs(users=None):
-    """Enabled cron jobs across the given agent users (default: AGENT_USERS)."""
+    """Enabled cron jobs across the given agent users (default: AGENT_USERS).
+
+    Each job also gets 'next_ts' (epoch seconds or None). It is derived here,
+    on the server that formatted 'next', because a hub in another timezone
+    can't parse that display string correctly. Added in this wrapper so the
+    per-layout readers stay unchanged.
+    """
     jobs = []
     for user in (AGENT_USERS if users is None else users):
         read = _hermes_cron if workspace_kind(user) == 'hermes' else _openclaw_cron
@@ -441,6 +457,8 @@ def get_cron_jobs(users=None):
             continue
         except Exception as e:
             jobs.append({'user': user, 'name': 'Error', 'desc': str(e), 'next': 'N/A'})
+    for job in jobs:
+        job['next_ts'] = _stamp_epoch(job.get('next'))
     jobs.sort(key=lambda j: j['next'])
     return jobs
 
