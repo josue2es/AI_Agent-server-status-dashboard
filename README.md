@@ -4,11 +4,13 @@ A self-hosted monitoring dashboard for a fleet of servers — those running AI a
 
 ![Dashboard](https://img.shields.io/badge/python-3.10%2B-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **Working on this repo (human or AI agent)?** Read [CLAUDE.md](CLAUDE.md) first — function-level code map, threading model, and conventions — so you can jump straight to the right part of `dashboard.py` instead of reading all ~860 lines. The task queue and the multi-server feature spec are in [NEXT_STEPS.md](NEXT_STEPS.md).
+> **Working on this repo (human or AI agent)?** Read [CLAUDE.md](CLAUDE.md) first — function-level code map, threading model, and conventions — so you can jump straight to the right part of `dashboard.py` instead of reading all ~2,200 lines. The task queue and the multi-server feature spec are in [NEXT_STEPS.md](NEXT_STEPS.md).
 
 ## Features
 
 - **Multi-server monitoring** — pick a server from the header and the whole page reloads for it. Add servers from a popup dialog (no CLI, no restart); each one is asked whether it runs AI agents, and the agent panels only appear for those that do — a plain server shows the system panels and nothing else
+- **Alerts to Telegram** — a server going down, a frozen collector, a full disk, sustained high RAM/CPU/packet loss, or an agent's cron job not running on schedule. One message when it starts, one when it clears; shown on the dashboard too
+- **Fleet overview** — with more than one server, a card per server at the top of the page (up/down, CPU/RAM/disk, ping, agents, alert count); click one to open it
 - **Live system stats** — CPU, RAM, disk, network throughput, ping/jitter/packet loss
 - **Historical charts** — rolling window of the last 720 samples (~3 h), 24-hour retention in SQLite (ECharts)
 - **AI agent integration** — displays active cron jobs, agent memories, and issues from every configured user (default: `hermes` and `openclaw`), each entry tagged with its owner
@@ -65,6 +67,37 @@ Every route requires `Authorization: Bearer <DASHBOARD_NODE_TOKEN>` and answers 
 Separately, **`GET /health`** needs no token and is served in both modes — `{"status":"ok","mode":...,"last_sample_age_s":...}` for external uptime monitors. It carries no secrets and says nothing about other servers.
 
 Setting `DASHBOARD_NODE_TOKEN` on a hub also exposes these routes, so one hub can be monitored by another.
+
+## Alerts
+
+The hub checks every server every `DASHBOARD_FLEET_INTERVAL` seconds (default 30) and raises an alert when:
+
+| Rule | Fires when | Default |
+|---|---|---|
+| Down | the server can't be read | for 90 s (`DASHBOARD_ALERT_DOWN_AFTER`) |
+| Collector stalled | the server answers but its metrics stop updating | same timeout as Down |
+| Disk | disk use is at or over the limit | 90 %, immediately |
+| RAM / CPU / packet loss | the value stays at or over the limit | 90 % / 95 % / 20 %, for 5 min (`DASHBOARD_ALERT_SUSTAIN`) |
+| Cron overdue | an enabled agent cron job is past its scheduled run, usually meaning the agent isn't running | 15 min late (`DASHBOARD_ALERT_CRON_GRACE`) |
+
+Set any threshold to `0` to turn that rule off. Active alerts and the most recently resolved ones show in the **Alerts** card. Alerts are stored in SQLite, so restarting the hub doesn't re-send or lose them. While a server can't be read, its other alerts stay as they were rather than counting as fixed. Only the hub raises alerts; nodes just need to be reachable. A node running an older `dashboard.py` still gets the Down rule, but update it to get the disk, CPU and cron rules.
+
+### Telegram setup
+
+1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, and copy the **token** it gives you.
+2. Send any message to your new bot (or add it to a group), then open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy the `"chat":{"id": ...}` number. Group ids are negative.
+3. Set both on the hub and restart it:
+
+   ```ini
+   Environment=DASHBOARD_TELEGRAM_TOKEN=<token>
+   Environment=DASHBOARD_TELEGRAM_CHAT_ID=<chat id>
+   ```
+
+4. Click **Send test alert** in the Alerts card. The startup log shows `Alerts: Telegram delivery on`.
+
+You get one message when an alert opens (🔴) and one when it clears (✅). Without the two settings, everything works the same but alerts appear only on the dashboard.
+
+> **Blocked ICMP:** if a server can't ping out (some cloud firewalls), it reports 100 % packet loss constantly. Set `DASHBOARD_ALERT_LOSS=0` on the hub to silence that rule.
 
 ## How multi-user aggregation works
 
@@ -158,6 +191,8 @@ ExecStart=/opt/ai-agents-dashboard/venv/bin/python /opt/ai-agents-dashboard/dash
 Environment=DASHBOARD_USERS=hermes,openclaw
 Environment=DASHBOARD_TZ=America/El_Salvador
 # Environment=DASHBOARD_PASSWORD_HASH=<your sha256 hash>
+# Environment=DASHBOARD_TELEGRAM_TOKEN=<bot token>      (alerts, see "Alerts")
+# Environment=DASHBOARD_TELEGRAM_CHAT_ID=<chat id>
 Restart=on-failure
 RestartSec=5
 
@@ -239,19 +274,31 @@ All configuration is via environment variables ([`.env.example`](.env.example) l
 | `DASHBOARD_TZ` | `America/El_Salvador` | Timezone for chart labels and cron times |
 | `DASHBOARD_SPEEDTEST_BIN` | *(auto-detect)* | Path to the speed-test CLI. Unset searches `speedtest`, `speedtest-ookla`, `speedtest-cli` on `PATH`, then `/usr/bin`, `/usr/local/bin` and `/snap/bin`. The legacy name `SPEEDTEST_BIN` is still read |
 | `DASHBOARD_SPEEDTEST_COOLDOWN` | `180` | Seconds between speed tests, enforced per server. A run saturates the link for ~20 s |
+| `DASHBOARD_TELEGRAM_TOKEN` | *(unset)* | Telegram bot token for alert delivery (hub). A secret. Unset means alerts show on the dashboard only |
+| `DASHBOARD_TELEGRAM_CHAT_ID` | *(unset)* | Chat or group id the bot sends alerts to |
+| `DASHBOARD_FLEET_INTERVAL` | `30` | Seconds between the hub's polls of every server (fleet grid + alert rules) |
+| `DASHBOARD_ALERT_DISK` | `90` | Disk-use % that alerts immediately. `0` disables |
+| `DASHBOARD_ALERT_RAM` | `90` | RAM % that alerts once sustained. `0` disables |
+| `DASHBOARD_ALERT_CPU` | `95` | CPU % that alerts once sustained. `0` disables |
+| `DASHBOARD_ALERT_LOSS` | `20` | Packet-loss % that alerts once sustained. `0` disables (do this where ICMP is blocked) |
+| `DASHBOARD_ALERT_SUSTAIN` | `300` | Seconds RAM / CPU / loss must stay over the limit before alerting |
+| `DASHBOARD_ALERT_DOWN_AFTER` | `90` | Seconds a server may be unreachable, or its collector frozen, before alerting. `0` disables |
+| `DASHBOARD_ALERT_CRON_GRACE` | `900` | Seconds past a cron job's scheduled run before it counts as overdue. `0` disables |
 
 ## Dashboard Layout
 
 0. Server selector + **⚙ Manage servers** (header)
-1. Live Resource Usage (CPU & RAM)
-2. Network Stats (latency, jitter, packet loss)
-3. Network Throughput
-4. API Test\* / Memory & Disk / Speed Test
-5. Top Processes & Security Logins
-6. Active Cron Jobs (all users)\*
-7. Model Configuration — All Profiles (per agent)\*
-8. Recent Memories (per user)\*
-9. Active & Resolved Issues (tagged by user)\*
+1. Fleet: one card per server, click to open (shown only with 2+ servers)
+2. Alerts: active and recently resolved, Telegram status, **Send test alert**
+3. Live Resource Usage (CPU & RAM)
+4. Network Stats (latency, jitter, packet loss)
+5. Network Throughput
+6. API Test\* / Memory & Disk / Speed Test
+7. Top Processes & Security Logins
+8. Active Cron Jobs (all users)\*
+9. Model Configuration — All Profiles (per agent)\*
+10. Recent Memories (per user)\*
+11. Active & Resolved Issues (tagged by user)\*
 
 \* Agent panels. They are shown only when the selected server actually has an agent
 workspace — listing usernames isn't enough, since `DASHBOARD_USERS` carries a default and
@@ -261,7 +308,7 @@ this group because the keys it probes come from the agents' auth profiles.)
 
 ## Architecture (for contributors & AI agents)
 
-Everything lives in one file, [`dashboard.py`](dashboard.py), organized in sections marked with `# ---------------- <name>` comments: env config → `database` → `metric collector` (daemon thread, 15 s sampling) → `multi-user agent data` → `model / profile config` → `API test` → `speed test` → `server registry` → `data sources` → `node API` → `UI` (NiceGUI pages) → `main`.
+Everything lives in one file, [`dashboard.py`](dashboard.py), organized in sections marked with `# ---------------- <name>` comments: env config → `database` → `metric collector` (daemon thread, 15 s sampling) → `multi-user agent data` → `model / profile config` → `API test` → `speed test` → `server registry` → `data sources` → `alerts` (hub-only fleet watcher thread) → `node API` → `UI` (NiceGUI pages) → `main`.
 
 Every panel reads through the `data sources` seam (`source_snapshot` / `source_history` / `source_agentdata`), which returns the same shapes whether the selected server is local or remote — so the UI never branches on where the data came from.
 
@@ -282,13 +329,14 @@ Conventions: single file, plain functions, env-var config (`DASHBOARD_*`, read o
 
 - **Set `DASHBOARD_PASSWORD_HASH`.** Left unset, the dashboard generates a random password on first start and prints it once to the log (`journalctl -u ai-agents-dashboard`) — recoverable, but easy to miss. There is no default password in the source.
 - **Node tokens are secrets.** Generate one per server (`openssl rand -hex 32`), never reuse them, and keep `servers.json` at mode `0600` — the dashboard writes it that way, so don't loosen it.
+- **The Telegram bot token is a secret.** Anyone holding it can send as your bot and read its updates. Keep it out of the repo and shell history; for a tighter setup, put it in an `EnvironmentFile=` readable only by root. The dashboard never logs it or shows it in the UI.
 - **Hub → node traffic is plain HTTP** unless you proxy it. Keep nodes on a private interface, a LAN, or a VPN, or front them with a TLS reverse proxy. A node with a reachable port and a leaked token exposes its metrics and lets a caller trigger API and speed tests on it.
 - The dashboard itself serves plain HTTP on `0.0.0.0`. Put it behind a TLS reverse proxy (nginx/caddy) or keep it on a private interface/VPN before exposing it.
 - It runs as **root** and reads every configured user's `~/.openclaw`, including `auth-profiles.json` (API keys) for the API test panel. Only configure users whose data the dashboard operator may see.
 
 ## Notes
 
-- The dashboard runs entirely on your own servers — no external services, no token usage
+- The dashboard runs entirely on your own servers, with no token usage. The only outside service it ever contacts on its own is Telegram, and only if you configure alerts
 - System metrics (CPU, RAM, network) are sampled every 15 seconds by a background collector on each server
 - Agent data (cron jobs, model config, memories, issues) refreshes every 60 seconds
 - All metric data is stored locally in SQLite with 24-hour retention

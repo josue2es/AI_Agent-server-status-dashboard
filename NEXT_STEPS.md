@@ -39,8 +39,8 @@ Produced 2026-07-31 from a full code review of `dashboard.py` plus the owner's f
 - [x] D2.1 Hermes Agent workspace support
 - [ ] D2.2 Hermes API key discovery (follow-up, see below)
 - [x] F2.1 Machine-readable snapshot + cron fields (prerequisite for F2.2)
-- [ ] F2.2 Alerts with Telegram delivery
-- [ ] F2.3 Fleet overview grid
+- [x] F2.2 Alerts with Telegram delivery
+- [x] F2.3 Fleet overview grid
 
 ## P1 — Security (land these first; they are small)
 
