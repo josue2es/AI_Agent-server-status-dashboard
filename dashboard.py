@@ -9,6 +9,7 @@ config) is read from each configured user's agent workspace — openclaw
 (~/.openclaw) or Hermes Agent (~/.hermes), detected per user.
 """
 
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -98,6 +99,25 @@ DISPLAY_POINTS = 720  # 3 hours of 15s samples shown on charts
 REMOTE_TIMEOUT = 4  # seconds for a hub -> node data call
 REMOTE_ACTION_TIMEOUT = 90  # seconds for a hub -> node action (API / speed test)
 
+# Alerts (hub only). Telegram delivery is optional: without both values alerts
+# still show on the dashboard, they just aren't sent anywhere. The token is a
+# secret and must never reach a log, an error message, or the UI.
+TELEGRAM_TOKEN = os.environ.get('DASHBOARD_TELEGRAM_TOKEN', '').strip()
+TELEGRAM_CHAT_ID = os.environ.get('DASHBOARD_TELEGRAM_CHAT_ID', '').strip()
+# Seconds between the hub's polls of every server (fleet grid + alert rules).
+FLEET_INTERVAL = int(os.environ.get('DASHBOARD_FLEET_INTERVAL', '30'))
+# Alert thresholds; 0 disables a rule. Disk fires at once; RAM, CPU and packet
+# loss must stay over the line for ALERT_SUSTAIN seconds, so a spike doesn't page.
+ALERT_DISK = float(os.environ.get('DASHBOARD_ALERT_DISK', '90'))  # % used
+ALERT_RAM = float(os.environ.get('DASHBOARD_ALERT_RAM', '90'))  # % used
+ALERT_CPU = float(os.environ.get('DASHBOARD_ALERT_CPU', '95'))  # % busy
+ALERT_LOSS = float(os.environ.get('DASHBOARD_ALERT_LOSS', '20'))  # % packet loss
+ALERT_SUSTAIN = int(os.environ.get('DASHBOARD_ALERT_SUSTAIN', '300'))
+# Seconds a server may be unreachable (or its collector frozen) before alerting.
+ALERT_DOWN_AFTER = int(os.environ.get('DASHBOARD_ALERT_DOWN_AFTER', '90'))
+# Seconds past a cron job's scheduled run before it counts as overdue.
+ALERT_CRON_GRACE = int(os.environ.get('DASHBOARD_ALERT_CRON_GRACE', '900'))
+
 # Exact provider model IDs only — never construct or date-suffix one. The
 # Google and Moonshot lists are left as-is: they were not re-verified against
 # those providers' docs, and a wrong ID here is a 404 at test time.
@@ -117,6 +137,10 @@ cooldown_lock = threading.Lock()
 
 latest = {}  # most recent system snapshot, written by the collector thread
 latest_lock = threading.Lock()
+
+# Per-server summary for the fleet grid, written only by fleet_watcher (hub).
+fleet = {}
+fleet_lock = threading.Lock()
 
 
 def user_path(user, *parts):
@@ -156,6 +180,12 @@ def init_db():
         conn.execute('''CREATE TABLE IF NOT EXISTS speedtests
                         (timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
                          download REAL, upload REAL, ping REAL)''')
+        # One row per alert; resolved IS NULL while it is active. Persisted so
+        # a hub restart neither re-sends nor forgets open alerts.
+        conn.execute('''CREATE TABLE IF NOT EXISTS alerts
+                        (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         server TEXT NOT NULL, rule TEXT NOT NULL, message TEXT NOT NULL,
+                         started DATETIME DEFAULT CURRENT_TIMESTAMP, resolved DATETIME)''')
         conn.commit()
 
 
@@ -248,6 +278,7 @@ def get_sys_info():
     try:
         total, used, _free = shutil.disk_usage(DISK_PATH)
         info['disk'] = f"{used/(1024**3):.2f} GB / {total/(1024**3):.2f} GB ({(used/total)*100:.1f}%)"
+        info['disk_percent'] = round((used / total) * 100, 1)  # numeric, for alerts and the fleet grid
     except Exception:
         info['disk'] = 'Error fetching disk space'
 
@@ -323,6 +354,7 @@ def collector():
                 idle_diff = data['cpu_raw']['idle'] - last_cpu_idle
                 total_diff = data['cpu_raw']['total'] - last_cpu_total
                 cpu_pct = ((total_diff - idle_diff) / total_diff) * 100.0 if total_diff > 0 else 0.0
+                data['cpu_percent'] = round(cpu_pct, 1)  # absent until a delta exists
 
                 with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
                     conn.execute(
@@ -430,8 +462,22 @@ def _hermes_cron(user):
     return jobs
 
 
+def _stamp_epoch(text):
+    """Inverse of the readers' '%Y-%m-%d %H:%M:%S' LOCAL_TZ format; None for 'N/A'."""
+    try:
+        return datetime.strptime(text, '%Y-%m-%d %H:%M:%S').replace(tzinfo=LOCAL_TZ).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def get_cron_jobs(users=None):
-    """Enabled cron jobs across the given agent users (default: AGENT_USERS)."""
+    """Enabled cron jobs across the given agent users (default: AGENT_USERS).
+
+    Each job also gets 'next_ts' (epoch seconds or None). It is derived here,
+    on the server that formatted 'next', because a hub in another timezone
+    can't parse that display string correctly. Added in this wrapper so the
+    per-layout readers stay unchanged.
+    """
     jobs = []
     for user in (AGENT_USERS if users is None else users):
         read = _hermes_cron if workspace_kind(user) == 'hermes' else _openclaw_cron
@@ -441,6 +487,8 @@ def get_cron_jobs(users=None):
             continue
         except Exception as e:
             jobs.append({'user': user, 'name': 'Error', 'desc': str(e), 'next': 'N/A'})
+    for job in jobs:
+        job['next_ts'] = _stamp_epoch(job.get('next'))
     jobs.sort(key=lambda j: j['next'])
     return jobs
 
@@ -1085,6 +1133,332 @@ def remote_speedtest(server):
         return f'node unreachable: {e}'
 
 
+# ------------------------------------------------------------------ alerts
+
+def telegram_configured():
+    return bool(TELEGRAM_TOKEN and TELEGRAM_CHAT_ID)
+
+
+def send_telegram(text):
+    """Send one Telegram message. Returns (ok, detail, retry) and never raises.
+
+    `retry` is True for failures that can clear by themselves (no network, rate
+    limit, Telegram outage) and False for ones that can't (bad token or chat id).
+
+    The bot token is part of the request URL (that's Telegram's API design),
+    so failures are reported as the HTTP code plus Telegram's own description,
+    never with the URL, which would leak the token into a log or the UI.
+    """
+    if not telegram_configured():
+        return False, 'Telegram is not configured', False
+    url = ('https://api.telegram.org/bot'
+           + urllib.parse.quote(TELEGRAM_TOKEN, safe=':') + '/sendMessage')
+    body = json.dumps({'chat_id': TELEGRAM_CHAT_ID, 'text': text,
+                       'disable_web_page_preview': True}).encode()
+    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+        return True, 'sent', False
+    except urllib.error.HTTPError as e:
+        try:
+            desc = str(json.loads(e.read()).get('description', ''))
+        except Exception:
+            desc = ''
+        return (False, f'Telegram answered HTTP {e.code}' + (f': {desc}' if desc else ''),
+                e.code == 429 or e.code >= 500)
+    except urllib.error.URLError as e:
+        return False, f'could not reach Telegram: {e.reason}', True
+    except Exception as e:
+        return False, f'Telegram send failed ({type(e).__name__})', True
+
+
+def _utc_to_local(raw):
+    """SQLite's UTC 'YYYY-MM-DD HH:MM:SS' as local 'YYYY-MM-DD HH:MM', or ''."""
+    if not raw:
+        return ''
+    stamp = datetime.strptime(raw, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    return stamp.astimezone(LOCAL_TZ).strftime('%Y-%m-%d %H:%M')
+
+
+def alert_lists(recent_limit=5):
+    """(active, recently resolved) alerts for the UI, newest resolved first."""
+    cols = 'SELECT server, rule, message, started, resolved FROM alerts '
+    with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+        active = conn.execute(cols + 'WHERE resolved IS NULL ORDER BY started').fetchall()
+        recent = conn.execute(cols + 'WHERE resolved IS NOT NULL ORDER BY resolved DESC LIMIT ?',
+                              (recent_limit,)).fetchall()
+
+    def shape(rows):
+        return [{'server': r[0], 'rule': r[1], 'message': r[2],
+                 'started': _utc_to_local(r[3]), 'resolved': _utc_to_local(r[4])} for r in rows]
+    return shape(active), shape(recent)
+
+
+def fleet_status():
+    """A copy of the fleet cache: {server name: summary}."""
+    with fleet_lock:
+        return {name: dict(info) for name, info in fleet.items()}
+
+
+# State below is owned by the fleet_watcher thread; nothing else touches it.
+_alert_open = {}    # (server, rule) -> (row id, message) of every active alert
+_breach_since = {}  # (server, rule) -> when the condition was first seen true
+_sample_seen = {}   # server -> (last sampled_at, hub time it last changed)
+_outbox = collections.deque(maxlen=100)  # messages waiting for Telegram, oldest first
+
+
+def _load_open_alerts():
+    """Pick up alerts left open by a previous run, so they aren't re-sent."""
+    with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+        for rid, server, rule, message in conn.execute(
+                'SELECT id, server, rule, message FROM alerts WHERE resolved IS NULL'):
+            _alert_open[(server, rule)] = (rid, message)
+
+
+def _notify(text):
+    if telegram_configured():
+        _outbox.append(text[:4000])  # Telegram rejects anything over 4096
+
+
+def _flush_outbox():
+    """Send queued messages in order. When Telegram can't be reached the rest
+    wait for the next tick: the outage that raises an alert is often the same
+    one that blocks its delivery. A message Telegram rejects is dropped.
+    """
+    while _outbox:
+        ok, detail, retry = send_telegram(_outbox[0])
+        if not ok:
+            print(f"Alert delivery failed{', will retry' if retry else ''}: {detail}", flush=True)
+            if retry:
+                return
+        _outbox.popleft()
+
+
+def _open_alert(server, rule, message):
+    with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+        cur = conn.execute('INSERT INTO alerts (server, rule, message) VALUES (?, ?, ?)',
+                           (server, rule, message))
+        conn.commit()
+        _alert_open[(server, rule)] = (cur.lastrowid, message)
+    print(f'ALERT {server}: {message}', flush=True)
+    _notify(f'🔴 {server} — {message}')
+
+
+def _resolve_alert(server, rule, notify=True):
+    rid, message = _alert_open[(server, rule)]
+    with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute('UPDATE alerts SET resolved = CURRENT_TIMESTAMP WHERE id = ?', (rid,))
+        conn.commit()
+    del _alert_open[(server, rule)]  # only once saved, so a failed write is retried
+    if notify:
+        print(f'RESOLVED {server}: {message}', flush=True)
+        _notify(f'✅ {server} — resolved: {message}')
+
+
+def _evaluate(server, rule, message, sustain, now):
+    """Advance one rule. `message` is None while the condition is false.
+
+    The alert opens once the condition has held for `sustain` seconds, and
+    resolves (with a notification) the first time it is seen false.
+    """
+    key = (server, rule)
+    if message is None:
+        _breach_since.pop(key, None)
+        if key in _alert_open:
+            _resolve_alert(server, rule)
+        return
+    since = _breach_since.setdefault(key, now)
+    if key not in _alert_open and now - since >= sustain:
+        _open_alert(server, rule, message)
+
+
+def _disable_rule(server, rule):
+    """A rule switched off (threshold 0) closes its alert without a message."""
+    _breach_since.pop((server, rule), None)
+    if (server, rule) in _alert_open:
+        _resolve_alert(server, rule, notify=False)
+
+
+def _check_snapshot(name, snap, now):
+    """Metric rules for a server that answered. A field the snapshot lacks
+    (an older node) skips its rule rather than firing or resolving it."""
+    stamp = snap.get('sampled_at')
+    if not ALERT_DOWN_AFTER:
+        _disable_rule(name, 'stale')
+    elif stamp is not None:
+        # Judged on the hub's clock, by whether the stamp moves, so clock skew
+        # between hub and node can't trip it.
+        # The stamp only moves once per COLLECT_INTERVAL, so a short
+        # ALERT_DOWN_AFTER mustn't mistake the gap between samples for a stall.
+        last, changed = _sample_seen.get(name, (None, now))
+        if stamp != last:
+            changed = now
+        _sample_seen[name] = (stamp, changed)
+        frozen = now - changed >= max(ALERT_DOWN_AFTER, 4 * COLLECT_INTERVAL)
+        if frozen:
+            _evaluate(name, 'stale', 'metrics collector stalled (no new sample)', 0, now)
+        elif last is not None and stamp != last:
+            # Only a stamp seen moving clears it. After a hub restart the first
+            # reading proves nothing, so a restored alert has to stay open.
+            _evaluate(name, 'stale', None, 0, now)
+
+    for rule, value, limit, sustain, label in (
+            ('disk', snap.get('disk_percent'), ALERT_DISK, 0, 'disk {v:.0f}% full'),
+            ('ram', snap.get('ram_percent'), ALERT_RAM, ALERT_SUSTAIN, 'RAM at {v:.0f}%'),
+            ('cpu', snap.get('cpu_percent'), ALERT_CPU, ALERT_SUSTAIN, 'CPU at {v:.0f}%'),
+            ('loss', snap.get('packet_loss'), ALERT_LOSS, ALERT_SUSTAIN, 'packet loss at {v:.0f}%')):
+        if not limit:
+            _disable_rule(name, rule)
+            continue
+        if not isinstance(value, (int, float)):
+            continue
+        if rule == 'disk' and (name, rule) in _alert_open and limit - 1 < value < limit:
+            continue  # hovering at the limit: clear only once a full point below it
+        message = None
+        if value >= limit:
+            held = f' for {sustain // 60}+ min' if sustain >= 60 else ''
+            message = label.format(v=value) + f' (limit {limit:g}%{held})'
+        _evaluate(name, rule, message, sustain, now)
+
+
+def _check_cron(name, jobs, now):
+    """One overdue rule per cron job, keyed 'cron:<user>/<job>'.
+
+    An enabled job whose next run is well in the past was not run by its
+    scheduler, which usually means the agent itself is down.
+    """
+    overdue = {}  # rule -> message, or None while on schedule
+    unreadable = set()  # users whose jobs.json couldn't be read this time
+    if ALERT_CRON_GRACE:
+        for job in jobs:
+            if job.get('name') == 'Error':
+                unreadable.add(job.get('user'))
+                continue
+            ts = job.get('next_ts')
+            if not isinstance(ts, (int, float)):
+                continue  # 'N/A', or a node too old to send next_ts
+            rule = f"cron:{job.get('user')}/{job.get('name')}"
+            # Names aren't unique (unnamed jobs all share one), so jobs with the
+            # same name share a rule: it is overdue if any of them is.
+            overdue.setdefault(rule, None)
+            if now - ts > ALERT_CRON_GRACE:
+                overdue[rule] = (f"cron job '{job.get('name')}' ({job.get('user')}) is overdue, "
+                                 f"due {job.get('next')}")
+    for rule, message in overdue.items():
+        _evaluate(name, rule, message, 0, now)
+
+    # A job that was deleted, disabled or renamed can't be overdue any more.
+    # One whose file can't be read right now might be, so it stays as it was.
+    def gone(key):
+        srv, rule = key
+        return (srv == name and rule.startswith('cron:') and rule not in overdue
+                and not any(rule.startswith(f'cron:{user}/') for user in unreadable))
+    for srv, rule in [k for k in _alert_open if gone(k)]:
+        _resolve_alert(srv, rule, notify=bool(ALERT_CRON_GRACE))
+    for key in [k for k in _breach_since if gone(k)]:
+        _breach_since.pop(key)
+
+
+def _describe(e):
+    """A failed read in words fit for a phone notification, not a urllib repr."""
+    if isinstance(e, urllib.error.HTTPError):
+        return f'HTTP {e.code}' + (' (check the node token)' if e.code == 401 else '')
+    if isinstance(e, urllib.error.URLError):
+        return str(e.reason)
+    return str(e) or type(e).__name__
+
+
+def _check_server(server, now, check_cron):
+    """Poll one server through the data-source seam and update cache + rules."""
+    name = server['name']
+    try:
+        snap = source_snapshot(server)
+    except Exception as e:
+        problem = f'{source_problem(server)}: {_describe(e)}'
+        if ALERT_DOWN_AFTER:
+            _evaluate(name, 'down', problem, ALERT_DOWN_AFTER, now)
+        else:
+            _disable_rule(name, 'down')
+        # Unknown is not fine: metric and cron alerts stay as they are.
+        with fleet_lock:
+            fleet.setdefault(name, {}).update({'ok': False, 'error': problem, 'checked': now})
+        return
+
+    _evaluate(name, 'down', None, 0, now)
+    _check_snapshot(name, snap, now)
+    summary = {'ok': True, 'error': None, 'checked': now,
+               'cpu': snap.get('cpu_percent'), 'ram': snap.get('ram_percent'),
+               'disk': snap.get('disk_percent'), 'ping': snap.get('ping_avg'),
+               'loss': snap.get('packet_loss')}
+
+    if not server['agents']:
+        summary['agents'] = 0
+        _check_cron(name, [], now)  # agents removed: their cron alerts can't apply
+    elif check_cron:
+        try:
+            data = source_agentdata(server)
+        except Exception:
+            data = None  # leave cron alerts as they are until a read succeeds
+        if data is not None:
+            summary['agents'] = len(data.get('present', server['agents']) or [])
+            _check_cron(name, data.get('cron') or [], now)
+
+    with fleet_lock:
+        fleet[name] = {**fleet.get(name, {}), **summary}
+
+
+def _fleet_tick(check_cron):
+    now = time.time()
+    servers = all_servers()
+    names = {s['name'] for s in servers}
+    # A server removed from the registry takes its alerts and state with it.
+    for srv, rule in [k for k in _alert_open if k[0] not in names]:
+        _resolve_alert(srv, rule, notify=False)
+    for key in [k for k in _breach_since if k[0] not in names]:
+        _breach_since.pop(key)
+    for gone in [n for n in _sample_seen if n not in names]:
+        _sample_seen.pop(gone)
+    with fleet_lock:
+        for gone in [n for n in fleet if n not in names]:
+            fleet.pop(gone)
+
+    for server in servers:
+        try:
+            _check_server(server, now, check_cron)
+        except Exception as e:
+            # e.g. a malformed reply: one bad node mustn't stop the others' checks.
+            print(f"Fleet check failed for {server['name']}: {e}", flush=True)
+            with fleet_lock:
+                fleet.setdefault(server['name'], {}).update(
+                    {'ok': False, 'error': f'check failed: {e}', 'checked': now})
+
+    with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("DELETE FROM alerts WHERE resolved < datetime('now', '-30 days')")
+        conn.commit()
+
+
+def fleet_watcher():
+    """Hub-only daemon thread: polls every server each FLEET_INTERVAL seconds,
+    fills the fleet-grid cache, and evaluates the alert rules.
+
+    The only writer of `fleet` and of the alerts table. Remote reads are
+    blocking urllib, which is fine here: this thread is not the event loop.
+    Agent data (for the cron rule and agent counts) is read every other tick.
+    """
+    _load_open_alerts()
+    tick = 0
+    while True:
+        started = time.monotonic()
+        try:
+            _fleet_tick(check_cron=(tick % 2 == 0))
+        except Exception as e:
+            print(f'Fleet watcher error: {e}', flush=True)
+        _flush_outbox()
+        tick += 1
+        time.sleep(max(1.0, FLEET_INTERVAL - (time.monotonic() - started)))
+
+
 # --------------------------------------------------------------- node API
 
 def _node_authorized(request):
@@ -1405,6 +1779,22 @@ def main_page():
                 .tooltip('Add or edit monitored servers')
         last_refresh = ui.label('Live updating every 15s.').classes('text-xs text-gray-500')
 
+        # Fleet grid: only worth the space once there's more than one server.
+        fleet_card = section_card('Fleet')
+        with fleet_card:
+            fleet_box = ui.row().classes('w-full gap-3')
+        fleet_card.set_visibility(False)
+
+        with section_card('Alerts'):
+            alerts_box = ui.column().classes('w-full gap-1')
+            with ui.row().classes('w-full items-center gap-3 no-wrap'):
+                ui.label('Telegram: on' if telegram_configured() else
+                         'Telegram: off. Set DASHBOARD_TELEGRAM_TOKEN and '
+                         'DASHBOARD_TELEGRAM_CHAT_ID to get alerts on your phone.') \
+                    .classes('text-xs text-gray-500 flex-1')
+                test_btn = ui.button('Send test alert').props('flat dense color=orange')
+                test_btn.set_visibility(telegram_configured())
+
         with section_card('Live Resource Usage (CPU & RAM)'):
             resource_chart = make_chart(
                 [('CPU Usage (%)', '#ff9900'), ('RAM Usage (%)', '#00ff00')],
@@ -1679,7 +2069,95 @@ def main_page():
         # its configured list, keeping the pre-existing behavior.
         apply_visibility(server, data.get('present', server['agents']))
 
+    def render_alerts(active, recent):
+        alerts_box.clear()
+        with alerts_box:
+            if not active:
+                ui.label('No active alerts.').classes('text-sm text-green-400')
+            for a in active:
+                with ui.row().classes('w-full items-baseline gap-2 no-wrap'):
+                    ui.label(f"[{a['server']}]").classes('text-xs text-[#ff9900] shrink-0')
+                    ui.label(a['message']).classes('text-sm text-red-400 flex-1')
+                    ui.label(f"since {a['started']}").classes('text-xs text-gray-500 shrink-0')
+            if recent:
+                ui.label('Recently resolved').classes('text-xs text-gray-500 mt-2')
+                for a in recent:
+                    with ui.row().classes('w-full items-baseline gap-2 no-wrap'):
+                        ui.label(f"[{a['server']}]").classes('text-xs text-gray-500 shrink-0')
+                        ui.label(a['message']).classes('text-xs text-gray-400 flex-1')
+                        ui.label(f"resolved {a['resolved']}").classes('text-xs text-gray-500 shrink-0')
+
+    def pct(value):
+        return f'{value:.0f}%' if isinstance(value, (int, float)) else '–'
+
+    def render_fleet(cache, active):
+        """One card per server from the watcher's cache. Never polls a node itself."""
+        servers = all_servers()
+        fleet_card.set_visibility(len(servers) > 1)
+        if len(servers) <= 1:
+            return
+        counts = {}
+        for a in active:
+            counts[a['server']] = counts.get(a['server'], 0) + 1
+        chosen = current_server()['name']
+        fleet_box.clear()
+        with fleet_box:
+            for s in servers:
+                info = cache.get(s['name'])
+                n = counts.get(s['name'], 0)
+                if info is None:
+                    color, status = 'text-gray-500', 'checking…'
+                elif not info.get('ok'):
+                    color, status = 'text-red-400', 'unreachable'
+                elif n:
+                    color, status = 'text-[#ff9900]', f"{n} alert{'s' if n > 1 else ''}"
+                else:
+                    color, status = 'text-green-400', 'OK'
+                border = 'border-[#ff9900]' if s['name'] == chosen else 'border-[#444]'
+                tile = ui.card().classes(
+                    f'bg-[#1e1e1e] border {border} p-3 w-60 gap-1 cursor-pointer')
+                tile.on('click', lambda name=s['name']: server_select.set_value(name))
+                with tile:
+                    with ui.row().classes('w-full items-center gap-2 no-wrap'):
+                        ui.icon('circle', size='xs').classes(color)
+                        ui.label(s['name']).classes('text-sm font-bold text-white flex-1 truncate')
+                        ui.label(status).classes(f'text-xs {color}')
+                    if info and info.get('ok'):
+                        ui.label(f"CPU {pct(info.get('cpu'))} · RAM {pct(info.get('ram'))}"
+                                 f" · Disk {pct(info.get('disk'))}").classes('text-xs text-gray-300')
+                        ping = info.get('ping')
+                        line = f'Ping {ping:.0f} ms' if isinstance(ping, (int, float)) and ping else 'Ping –'
+                        agents = info.get('agents')
+                        if agents:
+                            line += f" · {agents} agent{'s' if agents > 1 else ''}"
+                        ui.label(line).classes('text-xs text-gray-400')
+                    elif info:
+                        ui.label(info.get('error') or '').classes('text-xs text-red-400 w-full break-words')
+
+    async def refresh_alerts():
+        """Alerts card + fleet grid, both from the hub's own state (no node calls)."""
+        try:
+            active, recent = await run.io_bound(alert_lists)
+        except Exception as e:
+            alerts_box.clear()
+            with alerts_box:
+                ui.label(f'alerts unavailable: {e}').classes('text-sm text-red-400')
+            return
+        render_alerts(active, recent)
+        render_fleet(fleet_status(), active)
+
+    async def send_test_alert():
+        test_btn.disable()
+        try:
+            ok, detail, _ = await run.io_bound(
+                send_telegram, f'✅ Test alert from {NODE_NAME}: Telegram delivery works.')
+        finally:
+            test_btn.enable()
+        ui.notify('Test alert sent' if ok else f'Test alert failed: {detail}',
+                  color='positive' if ok else 'negative')
+
     async def refresh_all():
+        await refresh_alerts()
         await refresh_stats()
         await refresh_meta()
 
@@ -1703,8 +2181,10 @@ def main_page():
     sync_server_options()
     server_select.on_value_change(on_server_change)
     manage_btn.on_click(servers_dialog(on_registry_change).open)
+    test_btn.on_click(send_test_alert)
     apply_visibility(current_server())
 
+    ui.timer(COLLECT_INTERVAL, refresh_alerts)
     ui.timer(COLLECT_INTERVAL, refresh_stats)
     ui.timer(60, refresh_meta)
     ui.timer(0.1, refresh_all, once=True)  # don't leave the page blank until the first tick
@@ -1789,6 +2269,11 @@ if __name__ in {'__main__', '__mp_main__'}:
     if NODE_TOKEN:
         register_node_api()
     app.on_startup(lambda: threading.Thread(target=collector, daemon=True).start())
+    if MODE == 'hub':
+        # Report only whether delivery is set up — never the token itself.
+        print('Alerts: Telegram delivery ' + ('on' if telegram_configured()
+              else 'off (set DASHBOARD_TELEGRAM_TOKEN and DASHBOARD_TELEGRAM_CHAT_ID)'), flush=True)
+        app.on_startup(lambda: threading.Thread(target=fleet_watcher, daemon=True).start())
     ui.run(
         host='0.0.0.0',
         port=PORT,
