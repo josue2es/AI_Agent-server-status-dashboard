@@ -95,7 +95,7 @@ Set any threshold to `0` to turn that rule off. Active alerts and the most recen
 
 4. Click **Send test alert** in the Alerts card. The startup log shows `Alerts: Telegram delivery on`.
 
-You get one message when an alert opens (🔴) and one when it clears (✅). Without the two settings, everything works the same but alerts appear only on the dashboard.
+You get one message when an alert opens (🔴) and one when it clears (✅). If Telegram can't be reached, the message is retried for as long as the hub keeps running. A disk alert clears once usage is a full point below the limit, so hovering at it doesn't message you repeatedly. Without the two settings, everything works the same but alerts appear only on the dashboard.
 
 > **Blocked ICMP:** if a server can't ping out (some cloud firewalls), it reports 100 % packet loss constantly. Set `DASHBOARD_ALERT_LOSS=0` on the hub to silence that rule.
 

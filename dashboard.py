@@ -9,6 +9,7 @@ config) is read from each configured user's agent workspace — openclaw
 (~/.openclaw) or Hermes Agent (~/.hermes), detected per user.
 """
 
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -1139,14 +1140,17 @@ def telegram_configured():
 
 
 def send_telegram(text):
-    """Send one Telegram message. Returns (ok, detail) and never raises.
+    """Send one Telegram message. Returns (ok, detail, retry) and never raises.
+
+    `retry` is True for failures that can clear by themselves (no network, rate
+    limit, Telegram outage) and False for ones that can't (bad token or chat id).
 
     The bot token is part of the request URL (that's Telegram's API design),
     so failures are reported as the HTTP code plus Telegram's own description,
     never with the URL, which would leak the token into a log or the UI.
     """
     if not telegram_configured():
-        return False, 'Telegram is not configured'
+        return False, 'Telegram is not configured', False
     url = ('https://api.telegram.org/bot'
            + urllib.parse.quote(TELEGRAM_TOKEN, safe=':') + '/sendMessage')
     body = json.dumps({'chat_id': TELEGRAM_CHAT_ID, 'text': text,
@@ -1155,17 +1159,18 @@ def send_telegram(text):
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
-        return True, 'sent'
+        return True, 'sent', False
     except urllib.error.HTTPError as e:
         try:
             desc = str(json.loads(e.read()).get('description', ''))
         except Exception:
             desc = ''
-        return False, f'Telegram answered HTTP {e.code}' + (f': {desc}' if desc else '')
+        return (False, f'Telegram answered HTTP {e.code}' + (f': {desc}' if desc else ''),
+                e.code == 429 or e.code >= 500)
     except urllib.error.URLError as e:
-        return False, f'could not reach Telegram: {e.reason}'
+        return False, f'could not reach Telegram: {e.reason}', True
     except Exception as e:
-        return False, f'Telegram send failed ({type(e).__name__})'
+        return False, f'Telegram send failed ({type(e).__name__})', True
 
 
 def _utc_to_local(raw):
@@ -1200,6 +1205,7 @@ def fleet_status():
 _alert_open = {}    # (server, rule) -> (row id, message) of every active alert
 _breach_since = {}  # (server, rule) -> when the condition was first seen true
 _sample_seen = {}   # server -> (last sampled_at, hub time it last changed)
+_outbox = collections.deque(maxlen=100)  # messages waiting for Telegram, oldest first
 
 
 def _load_open_alerts():
@@ -1212,9 +1218,21 @@ def _load_open_alerts():
 
 def _notify(text):
     if telegram_configured():
-        ok, detail = send_telegram(text)
+        _outbox.append(text[:4000])  # Telegram rejects anything over 4096
+
+
+def _flush_outbox():
+    """Send queued messages in order. When Telegram can't be reached the rest
+    wait for the next tick: the outage that raises an alert is often the same
+    one that blocks its delivery. A message Telegram rejects is dropped.
+    """
+    while _outbox:
+        ok, detail, retry = send_telegram(_outbox[0])
         if not ok:
-            print(f'Alert delivery failed: {detail}', flush=True)
+            print(f"Alert delivery failed{', will retry' if retry else ''}: {detail}", flush=True)
+            if retry:
+                return
+        _outbox.popleft()
 
 
 def _open_alert(server, rule, message):
@@ -1228,10 +1246,11 @@ def _open_alert(server, rule, message):
 
 
 def _resolve_alert(server, rule, notify=True):
-    rid, message = _alert_open.pop((server, rule))
+    rid, message = _alert_open[(server, rule)]
     with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute('UPDATE alerts SET resolved = CURRENT_TIMESTAMP WHERE id = ?', (rid,))
         conn.commit()
+    del _alert_open[(server, rule)]  # only once saved, so a failed write is retried
     if notify:
         print(f'RESOLVED {server}: {message}', flush=True)
         _notify(f'✅ {server} — resolved: {message}')
@@ -1277,8 +1296,12 @@ def _check_snapshot(name, snap, now):
             changed = now
         _sample_seen[name] = (stamp, changed)
         frozen = now - changed >= max(ALERT_DOWN_AFTER, 4 * COLLECT_INTERVAL)
-        _evaluate(name, 'stale', 'metrics collector stalled (no new sample)' if frozen else None,
-                  0, now)
+        if frozen:
+            _evaluate(name, 'stale', 'metrics collector stalled (no new sample)', 0, now)
+        elif last is not None and stamp != last:
+            # Only a stamp seen moving clears it. After a hub restart the first
+            # reading proves nothing, so a restored alert has to stay open.
+            _evaluate(name, 'stale', None, 0, now)
 
     for rule, value, limit, sustain, label in (
             ('disk', snap.get('disk_percent'), ALERT_DISK, 0, 'disk {v:.0f}% full'),
@@ -1290,6 +1313,8 @@ def _check_snapshot(name, snap, now):
             continue
         if not isinstance(value, (int, float)):
             continue
+        if rule == 'disk' and (name, rule) in _alert_open and limit - 1 < value < limit:
+            continue  # hovering at the limit: clear only once a full point below it
         message = None
         if value >= limit:
             held = f' for {sustain // 60}+ min' if sustain >= 60 else ''
@@ -1303,24 +1328,35 @@ def _check_cron(name, jobs, now):
     An enabled job whose next run is well in the past was not run by its
     scheduler, which usually means the agent itself is down.
     """
-    seen = set()
+    overdue = {}  # rule -> message, or None while on schedule
+    unreadable = set()  # users whose jobs.json couldn't be read this time
     if ALERT_CRON_GRACE:
         for job in jobs:
+            if job.get('name') == 'Error':
+                unreadable.add(job.get('user'))
+                continue
             ts = job.get('next_ts')
-            if job.get('name') == 'Error' or not isinstance(ts, (int, float)):
-                continue  # unreadable jobs.json, 'N/A', or a node too old to send next_ts
+            if not isinstance(ts, (int, float)):
+                continue  # 'N/A', or a node too old to send next_ts
             rule = f"cron:{job.get('user')}/{job.get('name')}"
-            seen.add(rule)
-            overdue = now - ts > ALERT_CRON_GRACE
-            _evaluate(name, rule,
-                      f"cron job '{job.get('name')}' ({job.get('user')}) is overdue, "
-                      f"due {job.get('next')}" if overdue else None, 0, now)
+            # Names aren't unique (unnamed jobs all share one), so jobs with the
+            # same name share a rule: it is overdue if any of them is.
+            overdue.setdefault(rule, None)
+            if now - ts > ALERT_CRON_GRACE:
+                overdue[rule] = (f"cron job '{job.get('name')}' ({job.get('user')}) is overdue, "
+                                 f"due {job.get('next')}")
+    for rule, message in overdue.items():
+        _evaluate(name, rule, message, 0, now)
+
     # A job that was deleted, disabled or renamed can't be overdue any more.
-    for srv, rule in list(_alert_open):
-        if srv == name and rule.startswith('cron:') and rule not in seen:
-            _resolve_alert(srv, rule, notify=bool(ALERT_CRON_GRACE))
-    for key in [k for k in _breach_since
-                if k[0] == name and k[1].startswith('cron:') and k[1] not in seen]:
+    # One whose file can't be read right now might be, so it stays as it was.
+    def gone(key):
+        srv, rule = key
+        return (srv == name and rule.startswith('cron:') and rule not in overdue
+                and not any(rule.startswith(f'cron:{user}/') for user in unreadable))
+    for srv, rule in [k for k in _alert_open if gone(k)]:
+        _resolve_alert(srv, rule, notify=bool(ALERT_CRON_GRACE))
+    for key in [k for k in _breach_since if gone(k)]:
         _breach_since.pop(key)
 
 
@@ -1388,7 +1424,14 @@ def _fleet_tick(check_cron):
             fleet.pop(gone)
 
     for server in servers:
-        _check_server(server, now, check_cron)
+        try:
+            _check_server(server, now, check_cron)
+        except Exception as e:
+            # e.g. a malformed reply: one bad node mustn't stop the others' checks.
+            print(f"Fleet check failed for {server['name']}: {e}", flush=True)
+            with fleet_lock:
+                fleet.setdefault(server['name'], {}).update(
+                    {'ok': False, 'error': f'check failed: {e}', 'checked': now})
 
     with contextlib.closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute("DELETE FROM alerts WHERE resolved < datetime('now', '-30 days')")
@@ -1411,6 +1454,7 @@ def fleet_watcher():
             _fleet_tick(check_cron=(tick % 2 == 0))
         except Exception as e:
             print(f'Fleet watcher error: {e}', flush=True)
+        _flush_outbox()
         tick += 1
         time.sleep(max(1.0, FLEET_INTERVAL - (time.monotonic() - started)))
 
@@ -2105,7 +2149,7 @@ def main_page():
     async def send_test_alert():
         test_btn.disable()
         try:
-            ok, detail = await run.io_bound(
+            ok, detail, _ = await run.io_bound(
                 send_telegram, f'✅ Test alert from {NODE_NAME}: Telegram delivery works.')
         finally:
             test_btn.enable()
